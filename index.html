@@ -3051,6 +3051,87 @@
       let lightningStrikes = [];
       let mistBanks = [];
 
+      function getCoopLivingTargets() {
+        const list = [];
+        if (!player.downed && player.hp > 0) {
+          list.push({
+            id: myPeerId || 'host',
+            x: player.x,
+            y: player.y,
+            angle: player.angle,
+            radius: player.radius,
+            inGrass: player.inGrass,
+            mudCamoTimer: player.mudCamoTimer,
+            noiseTimer: player.noiseTimer,
+            bleedTimer: player.bleedTimer,
+            inWater: player.inWater,
+            isHost: true
+          });
+        }
+        if (coop.active && Array.isArray(coop.members)) {
+          for (const m of coop.members) {
+            if (m.id !== myPeerId && !m.downed && (m.hp || 0) > 0 && typeof m.x === 'number' && typeof m.y === 'number') {
+              list.push({
+                id: m.id,
+                x: m.x,
+                y: m.y,
+                angle: m.angle || 0,
+                radius: player.radius,
+                inGrass: false,
+                mudCamoTimer: 0,
+                noiseTimer: 0,
+                bleedTimer: 0,
+                inWater: false,
+                isHost: false
+              });
+            }
+          }
+        }
+        if (list.length === 0) {
+          list.push({
+            id: myPeerId || 'host',
+            x: player.x, y: player.y, angle: player.angle, radius: player.radius,
+            inGrass: player.inGrass, mudCamoTimer: player.mudCamoTimer,
+            noiseTimer: player.noiseTimer, bleedTimer: player.bleedTimer, inWater: player.inWater, isHost: true
+          });
+        }
+        return list;
+      }
+
+      function pickTigerTarget(t) {
+        const candidates = getCoopLivingTargets();
+        if (t.targetPeerId) {
+          const locked = candidates.find(c => c.id === t.targetPeerId);
+          if (locked) return locked;
+          t.targetPeerId = null;
+        }
+        let best = candidates[0];
+        let bestDist = Math.hypot(best.x - t.x, best.y - t.y);
+        for (let i = 1; i < candidates.length; i++) {
+          const d = Math.hypot(candidates[i].x - t.x, candidates[i].y - t.y);
+          if (d < bestDist) { bestDist = d; best = candidates[i]; }
+        }
+        if (t.alerted) t.targetPeerId = best.id;
+        return best;
+      }
+
+      function damageTigerTarget(tgt, amount, srcX, srcY, label = '', applyKnock = true) {
+        if (!tgt || tgt.isHost) {
+          return damagePlayer(amount, srcX, srcY, label, applyKnock);
+        }
+        broadcastCoopMsg({
+          type: 'coop_player_damage',
+          code: coop.code,
+          targetId: tgt.id,
+          dmg: amount,
+          srcX,
+          srcY,
+          label,
+          applyKnock
+        });
+        return true;
+      }
+
       function isPointInRiver(x, y) {
         if (isPointOnFord(x, y)) return false;
         const ry = getRiverYAt(x);
@@ -3774,6 +3855,24 @@
       function startWave(waveNum, regenMap = true) {
         wave = waveNum;
         tigers = [];
+        if (coop.active && waveNum > 1) {
+          if (player.downed) {
+            player.downed = false;
+            player.hp = player.maxHp;
+            player.invulnTimer = 2.0;
+            player.reviveProgress = 0;
+            addFloatingText(player.x, player.y - 28, 'REVIVED FOR NEW ROUND!', '#4ade80');
+            showToast('New round started — revived!', 2.2);
+          }
+          if (coop.isHost && Array.isArray(coop.members)) {
+            for (const cm of coop.members) {
+              if (cm.downed) {
+                cm.downed = false;
+                cm.hp = cm.maxHp || 100;
+              }
+            }
+          }
+        }
         supplyCrates = [];
         treeAvnis = [];
         updateRunHudBadges();
@@ -4070,6 +4169,7 @@
       }
 
       function triggerSwing(allowDemo = false) {
+        if (player.downed) return;
         if (!allowDemo && gameState === 'playing') maybeTriggerPlayerSickSneeze();
         if (gameState !== 'playing' && !(allowDemo && gameState === 'menu')) return;
         const minSwingStam = selectedClass === 'bob' ? (player.bobFuryTimer > 0 ? 0 : 18) : 8;
@@ -4186,6 +4286,7 @@
       }
 
       function triggerJab(allowDemo = false) {
+        if (player.downed) return;
         if (gameState !== 'playing' && !(allowDemo && gameState === 'menu')) return;
         if (player.attackCooldown > 0 || player.pinnedTimer > 0 || player.trapTimer > 0 || player.trapSetupTimer > 0 || player.stamina < 12) return;
         const baliMult = Math.pow(0.75, beltCount('bali'));
@@ -4474,6 +4575,7 @@
       }
 
       function triggerDodge(allowDemo = false) {
+        if (player.downed) return;
         if (gameState !== 'playing' && !(allowDemo && gameState === 'menu')) return;
         if (player.trapTimer > 0 || player.trapSetupTimer > 0 || player.bobRippedTimer > 0) return;
         if (selectedClass === 'francis' && player.tarzanRideTimer > 0) {
@@ -6053,6 +6155,12 @@
               }
             }
           }
+        } else if (player.downed) {
+          player.vx = 0;
+          player.vy = 0;
+          player.dodgeTimer = 0;
+          player.hopTimer = 0;
+          player.attackTimer = 0;
         } else if (!player.downed && player.pinnedTimer <= 0 && player.trapTimer <= 0 && player.trapSetupTimer <= 0 && !player.perchedOn) {
           let mx = 0, my = 0;
           if (keys['KeyW'] || keys['ArrowUp']) my -= 1;
@@ -6570,8 +6678,13 @@
                 const mDmg = pr.dmg || 12;
                 const blindBonus = typeof getSkillRank === 'function' ? 0.10 * getSkillRank('f_blind') : 0;
                 const bogMult = typeof getSkillRank === 'function' ? (1 + 0.12 * getSkillRank('f_bog')) : 1;
-                tg.hp -= mDmg;
-                tg.hitFlash = 0.12;
+                if (coop.active && !coop.isHost) {
+                  tg.hitFlash = 0.12;
+                  broadcastCoopMsg({ type: 'coop_hit', code: coop.code, attackerId: myPeerId, targetId: tg.id, dmg: mDmg, bleedAdd: 0, stagger: 0, pushX: 0, pushY: 0 });
+                } else {
+                  tg.hp -= mDmg;
+                  tg.hitFlash = 0.12;
+                }
                 tg.mudSlowTimer = Math.max(tg.mudSlowTimer || 0, 2.2 * bogMult);
                 addParticles(tg.x, tg.y, '#92400e', 12, 120);
                 if (Math.random() < (0.20 + blindBonus)) {
@@ -6606,7 +6719,12 @@
                     addFloatingText(player.x, player.y - 38, `SHAKE OFF! (${player.bobRipHitsNeeded} left)`, '#fbbf24');
                   }
                 }
-                tg.hp -= rDmg;
+                if (coop.active && !coop.isHost) {
+                  tg.hitFlash = 0.14;
+                  broadcastCoopMsg({ type: 'coop_hit', code: coop.code, attackerId: myPeerId, targetId: tg.id, dmg: rDmg, bleedAdd: 0, stagger: midAction ? 2.0 : 1.1, pushX: 0, pushY: 0 });
+                } else {
+                  tg.hp -= rDmg;
+                }
                 tg.state = 'stagger';
                 tg.stateTimer = midAction ? 2.0 : 1.1;
                 const kAng = Math.atan2(pr.vy, pr.vx);
@@ -6699,8 +6817,13 @@
                     addFloatingText(tg.x, tg.y - 48, 'HEADHUNTER CRIT!', '#fde047');
                   }
                 }
-                tg.hp -= bDmg;
-                tg.hitFlash = 0.18;
+                if (coop.active && !coop.isHost) {
+                  tg.hitFlash = 0.18;
+                  broadcastCoopMsg({ type: 'coop_hit', code: coop.code, attackerId: myPeerId, targetId: tg.id, dmg: bDmg, bleedAdd: 0, stagger: 0, pushX: 0, pushY: 0 });
+                } else {
+                  tg.hp -= bDmg;
+                  tg.hitFlash = 0.18;
+                }
                 playSound('hit');
                 addParticles(tg.x, tg.y, pr.explosive ? '#f97316' : '#ef4444', 20, 210);
                 addFloatingText(tg.x, tg.y - 28, pr.explosive ? `OVERCHARGE -${bDmg}!` : `RIFLE -${bDmg}!`, '#fde047');
@@ -6963,7 +7086,7 @@
             }
           }
 
-          if (!coop.active || coop.isHost) for (let i = tigers.length - 1; i >= 0; i--) {
+          for (let i = tigers.length - 1; i >= 0; i--) {
             const t = tigers[i];
             if (player.hitIds.has(t.id)) continue;
             const d = distPointToSegment(t.x, t.y, seg.startX, seg.startY, seg.endX, seg.endY);
@@ -7271,6 +7394,7 @@
                 broadcastCoopMsg({
                   type: 'coop_hit',
                   code: coop.code,
+                  attackerId: myPeerId,
                   targetId: t.id,
                   dmg,
                   bleedAdd,
@@ -7864,6 +7988,7 @@
         } else {
         for (let i = tigers.length - 1; i >= 0; i--) {
           const t = tigers[i];
+          const tgt = pickTigerTarget(t);
           if (t.isMirage) {
             t.cloakAlpha = 1;
             t.wasCloaked = false;
@@ -7907,7 +8032,7 @@
             }
             if (t.isBiteDecoy && Math.hypot(player.x - t.x, player.y - t.y) < player.radius + t.size * 0.75) {
               if (player.dodgeTimer <= 0) {
-                damagePlayer(12, t.x, t.y, 'DECOY BITE!');
+                damageTigerTarget(tgt, 12, t.x, t.y, 'DECOY BITE!');
                 player.bleedTimer = Math.max(player.bleedTimer || 0, 3.0);
               }
               addParticles(t.x, t.y, '#c084fc', 14, 150);
@@ -8049,7 +8174,7 @@
               shockwaves.push({ x: t.x, y: t.y, r: 12, maxR: 250, life: 0.44, maxLife: 0.44, color: '#38bdf8', fillColor: '#0284c7', lineWidth: 8 });
               playSound('roar');
               if (mDist < 240 && player.dodgeTimer <= 0) {
-                damagePlayer(Math.round(20 * tigerDmgScale(t)), t.x, t.y, 'TIDAL SURGE!');
+                damageTigerTarget(tgt, Math.round(20 * tigerDmgScale(t)), t.x, t.y, 'TIDAL SURGE!');
                 player.crippleTimer = Math.max(player.crippleTimer || 0, 1.6);
                 const kAng = Math.atan2(player.y - t.y, player.x - t.x);
                 player.x = Math.max(player.radius, Math.min(WORLD_W - player.radius, player.x + Math.cos(kAng) * 46));
@@ -8087,7 +8212,7 @@
               t.vy = Math.sin(uAng) * 640;
               shockwaves.push({ x: t.x, y: t.y, r: 10, maxR: 130, life: 0.30, maxLife: 0.30, color: '#ef4444', lineWidth: 7 });
               if (Math.hypot(player.x - t.x, player.y - t.y) < 120 && player.dodgeTimer <= 0) {
-                damagePlayer(Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'TITAN FLURRY!');
+                damageTigerTarget(tgt, Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'TITAN FLURRY!');
                 player.bleedTimer = Math.max(player.bleedTimer || 0, 4.0);
               }
               playSound('claw');
@@ -8101,7 +8226,7 @@
               shockwaves.push({ x: t.x, y: t.y, r: 12, maxR: 250, life: 0.45, maxLife: 0.45, color: '#c084fc', fillColor: '#4c1d95', lineWidth: 8 });
               playSound('roar');
               if (aDist < 240 && player.dodgeTimer <= 0) {
-                damagePlayer(Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'ECLIPSE HOWL!');
+                damageTigerTarget(tgt, Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'ECLIPSE HOWL!');
                 player.bleedTimer = Math.max(player.bleedTimer || 0, 4.5);
                 player.flashlightFlickerTimer = Math.max(player.flashlightFlickerTimer || 0, 1.6);
               }
@@ -8141,7 +8266,7 @@
                 player.crippleTimer = Math.max(player.crippleTimer || 0, 3.2 * Math.pow(0.5, beltCount('wendigopelt')));
                 const nearFlare = flares.some(fl => fl.litTimer > 0 && Math.hypot(player.x - fl.x, player.y - fl.y) < 165);
                 if (!nearFlare) player.flashlightFlickerTimer = Math.max(player.flashlightFlickerTimer || 0, 1.5);
-                damagePlayer(Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'SOUL FREEZE!');
+                damageTigerTarget(tgt, Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'SOUL FREEZE!');
                 addFloatingText(player.x, player.y - 26, nearFlare ? 'SOUL FREEZE!' : 'FLASHLIGHT FLICKER!', '#22d3ee');
               }
               playSound('hiss');
@@ -8180,7 +8305,7 @@
                 return Math.hypot(t.x + u * (player.x - t.x) - rk.x, t.y + u * (player.y - t.y) - rk.y) < rk.r * 0.9;
               });
               if (sDist < 230 && player.dodgeTimer <= 0 && !behindRock) {
-                damagePlayer(Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'PRIMORDIAL ROAR!');
+                damageTigerTarget(tgt, Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'PRIMORDIAL ROAR!');
                 player.roarSlowTimer = Math.max(player.roarSlowTimer || 0, 1.8 * Math.pow(0.5, beltCount('wendigopelt')));
                 const pAng = Math.atan2(player.y - t.y, player.x - t.x);
                 player.x = Math.max(player.radius, Math.min(WORLD_W - player.radius, player.x + Math.cos(pAng) * 34));
@@ -8213,9 +8338,9 @@
             playSound('roar');
           }
 
-          const decoyActive = playerDecoy && Math.hypot(playerDecoy.x - t.x, playerDecoy.y - t.y) < 260 && t.state === 'stalk';
-          const targetX = decoyActive ? playerDecoy.x : player.x;
-          const targetY = decoyActive ? playerDecoy.y : player.y;
+          const decoyActive = tgt.isHost && playerDecoy && Math.hypot(playerDecoy.x - t.x, playerDecoy.y - t.y) < 260 && t.state === 'stalk';
+          const targetX = decoyActive ? playerDecoy.x : tgt.x;
+          const targetY = decoyActive ? playerDecoy.y : tgt.y;
           const dx = targetX - t.x;
           const dy = targetY - t.y;
           const dist = Math.hypot(dx, dy);
@@ -8253,7 +8378,7 @@
             const silentMult = (selectedClass === 'francis' && typeof getSkillRank === 'function') ? Math.max(0.4, 1 - 0.12 * getSkillRank('f_silent')) : 1.0;
             detectRange = (baseSense + forwardBonus + noiseBonus + bleedBonus) * mudMult * sumatranMult * silentMult;
           }
-          const canSeePlayer = dist <= detectRange && (t.state === 'sleep' ? player.noiseTimer > 0 || dist < (isBob ? 200 : 110) : (isBob && dist < 340 ? true : hasLineOfSight(t.x, t.y, player.x, player.y)));
+          const canSeePlayer = dist <= detectRange && (t.state === 'sleep' ? tgt.noiseTimer > 0 || dist < (isBob ? 200 : 110) : (isBob && dist < 340 ? true : hasLineOfSight(t.x, t.y, tgt.x, tgt.y)));
           if (t._isRippingBob) {
             continue;
           }
@@ -8270,6 +8395,7 @@
 
           if (!t.alerted && !t.friendlyUntilHit && canSeePlayer) {
             t.alerted = true;
+            if (!t.targetPeerId && tgt && tgt.id) t.targetPeerId = tgt.id;
             if (!t.isCub) {
               const wasAsleep = t.state === 'sleep';
               t.state = 'stalk';
@@ -8306,7 +8432,7 @@
             }
 
             if (dist < 38 && t.swipeCooldown <= 0) {
-              damagePlayer(10, t.x, t.y, 'CUB SCRATCH!');
+              damageTigerTarget(tgt, 10, t.x, t.y, 'CUB SCRATCH!');
               t.swipeCooldown = 1.6;
               alertMotherOfCub(t, false);
             }
@@ -8646,7 +8772,7 @@
             player.y = Math.max(player.radius, Math.min(WORLD_H - player.radius, t.y + Math.sin(t.angle + Math.PI) * 24));
             if (t.eatTick <= 0) {
               t.eatTick = 0.45;
-              damagePlayer(Math.round(10 * tigerDmgScale(t)), t.x, t.y, 'RIVER MAUL! (5% ESCAPE)');
+              damageTigerTarget(tgt, Math.round(10 * tigerDmgScale(t)), t.x, t.y, 'RIVER MAUL! (5% ESCAPE)');
               addParticles(player.x, player.y, '#38bdf8', 8, 90);
             }
             if (t.grabTimer <= 0) {
@@ -8667,7 +8793,7 @@
             player.y = Math.max(player.radius, Math.min(WORLD_H - player.radius, t.y + Math.sin(t.angle) * 22));
             if (t.eatTick <= 0) {
               t.eatTick = 0.42;
-              damagePlayer(Math.round(11 * tigerDmgScale(t)), t.x, t.y, 'RIPPING APART! (5% ESCAPE)');
+              damageTigerTarget(tgt, Math.round(11 * tigerDmgScale(t)), t.x, t.y, 'RIPPING APART! (5% ESCAPE)');
               player.bleedTimer = Math.max(player.bleedTimer || 0, 4.0);
               addParticles(player.x, player.y, '#ef4444', 10, 110);
             }
@@ -8783,7 +8909,7 @@
             player.y = Math.max(player.radius, Math.min(WORLD_H - player.radius, t.y + Math.sin(t.angle) * 22));
             if (t.eatTick <= 0) {
               t.eatTick = 0.45;
-              damagePlayer(Math.round(10 * tigerDmgScale(t)), t.x, t.y, 'DEVOURING!');
+              damageTigerTarget(tgt, Math.round(10 * tigerDmgScale(t)), t.x, t.y, 'DEVOURING!');
               addParticles(player.x, player.y, '#dc2626', 8, 90);
               playSound('hit');
               shakeCamera(4, 0.12);
@@ -9006,7 +9132,7 @@
                       playSound('roar');
                       continue;
                     } else {
-                      damagePlayer(Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'BOSS DASH!');
+                      damageTigerTarget(tgt, Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'BOSS DASH!');
                     }
                   }
                 }
@@ -9027,7 +9153,7 @@
                   }
                   const bDist = Math.hypot(player.x - t.x, player.y - t.y);
                   if (bDist < player.radius + t.size + 16 && player.dodgeTimer <= 0) {
-                    damagePlayer(Math.round(30 * tigerDmgScale(t)), t.x, t.y, 'BULL-RUSH!');
+                    damageTigerTarget(tgt, Math.round(30 * tigerDmgScale(t)), t.x, t.y, 'BULL-RUSH!');
                   }
                 }
                 if ((wave > 10 || t.type === 'sprinkle') && t.dashPattern === 'zigzag' && (t.dashStep === 0 || (t.type === 'sprinkle' && t.dashStep === 1))) {
@@ -9139,7 +9265,7 @@
                 t.avniAnywhereLunge = false;
                 player.avniBlindTimer = 1.0;
                 if (player.dodgeTimer <= 0) {
-                  damagePlayer(Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'BLINDING LUNGE!');
+                  damageTigerTarget(tgt, Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'BLINDING LUNGE!');
                 }
                 t.state = 'stalk';
                 continue;
@@ -9178,7 +9304,7 @@
               }
               const bobMidSwing = selectedClass === 'bob' && player.attackTimer > 0 && player.attackType === 'swing';
               const pounceDmg = Math.round((bobMidSwing ? (t.type === 'siberian' ? 75 : 65) * 0.5 : (t.type === 'siberian' ? 75 : 65)) * tigerDmgScale(t));
-              if (damagePlayer(pounceDmg, t.x, t.y, bobMidSwing ? 'SHOULDER BLOCK!' : 'POUNCE!')) {
+              if (damageTigerTarget(tgt, pounceDmg, t.x, t.y, bobMidSwing ? 'SHOULDER BLOCK!' : 'POUNCE!')) {
                 if (bobMidSwing) {
                   t.state = 'stagger';
                   t.stateTimer = 1.0;
@@ -9200,7 +9326,7 @@
                 shockwaves.push({ x: t.x, y: t.y, r: 12, maxR: slamR + 30, life: 0.42, maxLife: 0.42, color: t.spec.minimapColor, fillColor: t.spec.minimapColor, lineWidth: t.type === 'ironhide' ? 9 : 7 });
                 if (dist < slamR) {
                   const slamBase = t.type === 'siberian' ? 18 : (t.type === 'ironhide' ? 32 : 24);
-                  damagePlayer(Math.round(slamBase * tigerDmgScale(t)), t.x, t.y, 'EARTHSHAKER!');
+                  damageTigerTarget(tgt, Math.round(slamBase * tigerDmgScale(t)), t.x, t.y, 'EARTHSHAKER!');
                 }
               }
               t.state = 'stalk';
@@ -9210,7 +9336,7 @@
             if (t.stateTimer <= 0) {
               if (dist <= player.radius + t.size + 18) {
                 const nightDmgMult = (t.type === 'trinil' || t.type === 'dreadclaw' || t.type === 'bloodfang' || t.type === 'wendigopelt' || t.type === 'ironhide' || t.type === 'melanistic' || t.type === 'avni' || t.type === 'champawat') ? 1.18 : 1.0;
-                if (damagePlayer(Math.round(42 * tigerDmgScale(t) * nightDmgMult), t.x, t.y, 'CLAW!')) {
+                if (damageTigerTarget(tgt, Math.round(42 * tigerDmgScale(t) * nightDmgMult), t.x, t.y, 'CLAW!')) {
                   triggerDreadclawGrab(t);
                   if (t.mutation === 'intellectual') {
                     let otherT = null;
@@ -9283,7 +9409,7 @@
             t.angle = angleToPlayer;
             if (t.stateTimer <= 0) {
               if (dist <= player.radius + t.size + 12) {
-                damagePlayer(Math.round(85 * tigerDmgScale(t)), t.x, t.y, 'NECK BITE!');
+                damageTigerTarget(tgt, Math.round(85 * tigerDmgScale(t)), t.x, t.y, 'NECK BITE!');
                 playSound('hit');
               }
               t.biteCooldown = 3.0;
@@ -9339,7 +9465,7 @@
                 shockwaves.push({ x: t.x, y: t.y, r: 8, maxR: 115, life: 0.30, maxLife: 0.30, color: '#f43f5e', lineWidth: 5 });
                 addParticles(t.x, t.y, '#f43f5e', 18, 175);
                 if (Math.hypot(player.x - t.x, player.y - t.y) < 95) {
-                  damagePlayer(Math.round(14 * tigerDmgScale(t)), t.x, t.y, 'SHADOW CLEAVE!');
+                  damageTigerTarget(tgt, Math.round(14 * tigerDmgScale(t)), t.x, t.y, 'SHADOW CLEAVE!');
                   player.bleedTimer = Math.max(player.bleedTimer || 0, 3.5);
                 }
                 addFloatingText(t.x, t.y - 24, 'SHADOW AMBUSH!', '#f43f5e');
@@ -9364,7 +9490,7 @@
                 t.abilityCooldown = 3.9;
                 shockwaves.push({ x: t.x, y: t.y, r: 10, maxR: 130, life: 0.30, maxLife: 0.30, color: '#f59e0b', lineWidth: 5 });
                 addParticles(t.x, t.y, '#d97706', 16, 170);
-                if (dist < 105) damagePlayer(Math.round(14 * tigerDmgScale(t)), t.x, t.y, 'CASPIAN RAM!');
+                if (dist < 105) damageTigerTarget(tgt, Math.round(14 * tigerDmgScale(t)), t.x, t.y, 'CASPIAN RAM!');
                 addFloatingText(t.x, t.y - 24, 'CASPIAN CHARGE!', '#f59e0b');
                 playSound('growl');
                 continue;
@@ -9422,7 +9548,7 @@
                   shockwaves.push({ x: t.x, y: t.y, r: 12, maxR: 195, life: 0.36, maxLife: 0.36, color: '#fbbf24', fillColor: '#7c2d12', lineWidth: 6 });
                   if (dist < 175) {
                     player.crippleTimer = Math.max(player.crippleTimer || 0, 1.5);
-                    damagePlayer(Math.round(14 * tigerDmgScale(t)), t.x, t.y, 'SOVEREIGN ROAR!');
+                    damageTigerTarget(tgt, Math.round(14 * tigerDmgScale(t)), t.x, t.y, 'SOVEREIGN ROAR!');
                   }
                 } else {
                   shockwaves.push({ x: t.x, y: t.y, r: 10, maxR: 165, life: 0.32, maxLife: 0.32, color: '#f87171', lineWidth: 5 });
@@ -9468,7 +9594,7 @@
                 t.abilityCooldown = 3.3;
                 shockwaves.push({ x: t.x, y: t.y, r: 8, maxR: 115, life: 0.26, maxLife: 0.26, color: t.spec.minimapColor, lineWidth: 4 });
                 if (t.type === 'javan' && dist < 95) {
-                  damagePlayer(Math.round(12 * tigerDmgScale(t)), t.x, t.y, 'SILENT SLASH!');
+                  damageTigerTarget(tgt, Math.round(12 * tigerDmgScale(t)), t.x, t.y, 'SILENT SLASH!');
                   player.bleedTimer = Math.max(player.bleedTimer || 0, 4.0);
                 }
                 addFloatingText(t.x, t.y - 24, t.type === 'bali' ? 'BLITZ DASH!' : (t.type === 'javan' ? 'SILENT SLASH!' : 'CANOPY LEAP!'), '#fbbf24');
@@ -9486,7 +9612,7 @@
                   seismicCraters.push({ x: t.x, y: t.y, r: 78, life: 3.5, maxLife: 3.5 });
                   shockwaves.push({ x: t.x, y: t.y, r: 10, maxR: 165, life: 0.34, maxLife: 0.34, color: '#d97706', fillColor: '#78350f', lineWidth: 6 });
                   if (dist < 135) {
-                    damagePlayer(Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'SEISMIC BITE!');
+                    damageTigerTarget(tgt, Math.round(22 * tigerDmgScale(t)), t.x, t.y, 'SEISMIC BITE!');
                     player.crippleTimer = Math.max(player.crippleTimer || 0, 1.6);
                   }
                   addFloatingText(t.x, t.y - 26, 'CRUSHING JAW!', '#d97706');
@@ -9516,7 +9642,7 @@
                 const novaR = t.type === 'champawat' ? 165 : 135;
                 shockwaves.push({ x: t.x, y: t.y, r: 10, maxR: novaR, life: 0.32, maxLife: 0.32, color: t.type === 'champawat' ? '#f43f5e' : '#e879f9', lineWidth: 6 });
                 if (t.type === 'champawat' && Math.hypot(player.x - t.x, player.y - t.y) < 130) {
-                  damagePlayer(Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'CRIMSON NOVA!');
+                  damageTigerTarget(tgt, Math.round(24 * tigerDmgScale(t)), t.x, t.y, 'CRIMSON NOVA!');
                   player.bleedTimer = Math.max(player.bleedTimer || 0, 5.0);
                 }
                 addFloatingText(t.x, t.y - 26, t.type === 'champawat' ? 'MAN-EATER BLINK!' : 'ABYSSAL BLINK!', '#e879f9');
@@ -9541,7 +9667,7 @@
                   t.abilityCooldown = 2.6;
                   shockwaves.push({ x: t.x, y: t.y, r: 8, maxR: 135, life: 0.28, maxLife: 0.28, color: '#ef4444', lineWidth: 5 });
                   if (dist < 115) {
-                    damagePlayer(Math.round(18 * tigerDmgScale(t)), t.x, t.y, 'BLOOD NOVA!');
+                    damageTigerTarget(tgt, Math.round(18 * tigerDmgScale(t)), t.x, t.y, 'BLOOD NOVA!');
                     player.bleedTimer = Math.max(player.bleedTimer || 0, 4.5);
                     t.hp = Math.min(t.maxHp, t.hp + 35);
                   }
@@ -9658,7 +9784,7 @@
                   seismicCraters.push({ x: t.x, y: t.y, r: 85, life: 3.5, maxLife: 3.5 });
                   shockwaves.push({ x: t.x, y: t.y, r: 14, maxR: 220, life: 0.42, maxLife: 0.42, color: '#f97316', fillColor: '#7c2d12', lineWidth: 8 });
                   if (dist < 180 && player.dodgeTimer <= 0) {
-                    damagePlayer(Math.round(26 * tigerDmgScale(t)), t.x, t.y, 'TRAMPLE QUAKE!');
+                    damageTigerTarget(tgt, Math.round(26 * tigerDmgScale(t)), t.x, t.y, 'TRAMPLE QUAKE!');
                   }
                   addFloatingText(t.x, t.y - 26, 'TRAMPLE QUAKE!', '#f97316');
                   playSound('roar');
@@ -9674,7 +9800,7 @@
                   shockwaves.push({ x: t.x, y: t.y, r: 12, maxR: 165, life: 0.4, maxLife: 0.4, color: '#ef4444', fillColor: '#f59e0b', lineWidth: 7 });
                   addParticles(t.x, t.y, '#ef4444', 22, 220);
                   if (dist < 135) {
-                    damagePlayer(20, t.x, t.y, 'GORGE SLAM!');
+                    damageTigerTarget(tgt, 20, t.x, t.y, 'GORGE SLAM!');
                     player.crippleTimer = 2.0;
                   }
                   addFloatingText(t.x, t.y - 26, 'USTAD GORGE LEAP!', '#ef4444');
@@ -13598,15 +13724,20 @@
           if (idx >= 0) {
             const t = tigers[idx];
             t.alerted = true;
-            t.hp -= msg.dmg;
+            if (!t.targetPeerId && msg.attackerId) t.targetPeerId = msg.attackerId;
+            let hitDmg = msg.dmg || 0;
+            if (t.armorTimer > 0) hitDmg = Math.max(1, Math.round(hitDmg * 0.60));
+            t.hp -= hitDmg;
             t.bleedStacks = Math.min(14, t.bleedStacks + (msg.bleedAdd || 0));
             t.hitFlash = 0.14;
             t.x += msg.pushX || 0;
             t.y += msg.pushY || 0;
             if (msg.stagger > 0) { t.state = 'stagger'; t.stateTimer = msg.stagger; }
-            addFloatingText(t.x, t.y - 20, `-${msg.dmg}`, '#38bdf8');
+            addFloatingText(t.x, t.y - 20, `-${hitDmg}`, '#38bdf8');
             if (t.hp <= 0) killTiger(t, idx);
           }
+        } else if (msg.type === 'coop_player_damage' && msg.targetId === myPeerId && !coop.isHost) {
+          damagePlayer(msg.dmg, msg.srcX, msg.srcY, msg.label || '', msg.applyKnock !== false);
         } else if (msg.type === 'revive_ping' && msg.targetId === myPeerId && player.downed) {
           player.downed = false;
           player.hp = Math.round(player.maxHp * 0.45);
